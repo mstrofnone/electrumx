@@ -1274,7 +1274,13 @@ Returns a name resolution proof, suitable for low-latency (single round-trip) re
 
 **Result**
 
-  A dictionary with transaction and proof data for each transaction associated with the name, from the most recent update back to either the registration transaction or a checkpointed transaction (whichever is later).
+  A dictionary with transaction and proof data for each confirmed transaction associated with the name, from the most recent update backwards.  The list stops at the registration transaction, an expired update chain, or a checkpointed transaction, whichever is encountered first.
+
+  An older update is omitted when the difference between its height and the next newer update's height reaches or exceeds the name expiration depth at the newer update's height.
+
+  Servers look up each raw transaction using the block hash from their header database as the block-hash argument to the daemon's ``getrawtransaction`` RPC.  Arbitrary historical name updates therefore do not require ``txindex``; the daemon must still be able to retrieve the referenced blocks.
+
+  The result proves inclusion of the returned transactions and their update chain.  It does not by itself prove a latest value or the nonexistence of a name.
 
 **Example**::
 
