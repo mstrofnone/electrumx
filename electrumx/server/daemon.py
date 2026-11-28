@@ -277,11 +277,16 @@ class Daemon:
         network_info = await self.getnetworkinfo()
         return network_info['relayfee']
 
-    async def getrawtransaction(self, hex_hash, verbose=False):
-        '''Return the serialized raw transaction with the given hash.'''
+    async def getrawtransaction(self, hex_hash, verbose=False, block_hash=None):
+        '''Return the serialized raw transaction with the given hash.
+
+        If block_hash is given, look the transaction up in that block.
+        '''
         # Cast to int because some coin daemons are old and require it
-        return await self._send_single('getrawtransaction',
-                                       (hex_hash, int(verbose)))
+        args = (hex_hash, int(verbose))
+        if block_hash is not None:
+            args += (block_hash, )
+        return await self._send_single('getrawtransaction', args)
 
     async def getrawtransactions(self, hex_hashes, replace_errs=True):
         '''Return the serialized raw transactions with the given hashes.
