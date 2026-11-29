@@ -1,3 +1,4 @@
+import json
 from unittest import mock
 
 import pytest
@@ -12,6 +13,7 @@ SCRIPT_HASH = 'ab' * 32
 TXID_OLD = '11' * 32
 TXID_MIDDLE = '22' * 32
 TXID_NEW = '33' * 32
+NAME_PROOF_MAX_ENTRIES = 100
 
 
 def block_hash_hex(height):
@@ -26,9 +28,10 @@ def merkle_result(txid, height):
     return {'block_height': height, 'merkle': [txid], 'pos': height % 7}
 
 
-def make_session(history):
+def make_session(history, max_send=Namecoin.DEFAULT_MAX_SEND):
     session = object.__new__(NameIndexElectrumX)
     session.coin = Namecoin
+    session.env = mock.Mock(max_send=max_send)
     session.db = mock.Mock()
     session.session_mgr = mock.Mock()
     session.session_mgr.limited_history = mock.AsyncMock(
@@ -202,4 +205,90 @@ async def test_name_proof_propagates_transaction_lookup_failure():
 
     assert exc_info.value is error
     session.transaction_merkle.assert_not_awaited()
+    session.block_header.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_name_proof_response_size_boundary():
+    history = [history_entry(TXID_OLD, 100_000)]
+    session = make_session(history)
+    result = await session.name_get_value_proof(SCRIPT_HASH)
+    encoded_size = len(json.dumps(result).encode())
+
+    exact_session = make_session(history, max_send=encoded_size)
+    assert await exact_session.name_get_value_proof(SCRIPT_HASH) == result
+
+    small_session = make_session(history, max_send=encoded_size - 1)
+    with pytest.raises(RPCError, match='name proof response too large'):
+        await small_session.name_get_value_proof(SCRIPT_HASH)
+    assert small_session.daemon_request.await_count == 1
+    assert small_session.transaction_merkle.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_name_proof_minimal_entry_overflow_precedes_backend_work():
+    session = make_session([history_entry(TXID_OLD, 100_000)], max_send=1)
+
+    with pytest.raises(RPCError, match='name proof response too large'):
+        await session.name_get_value_proof(SCRIPT_HASH)
+
+    session.db.fs_block_hashes.assert_not_awaited()
+    session.daemon_request.assert_not_awaited()
+    session.transaction_merkle.assert_not_awaited()
+    session.block_header.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_name_proof_entry_cap_precedes_backend_work():
+    entry_count = NAME_PROOF_MAX_ENTRIES + 1
+    history = [history_entry(f'{n:064x}', 100_000 + n)
+               for n in range(entry_count)]
+    session = make_session(history)
+
+    with pytest.raises(RPCError, match='update limit'):
+        await session.name_get_value_proof(SCRIPT_HASH)
+
+    session.db.fs_block_hashes.assert_not_awaited()
+    session.daemon_request.assert_not_awaited()
+    session.transaction_merkle.assert_not_awaited()
+    session.block_header.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_name_proof_expiration_precedes_entry_cap():
+    older = [history_entry(f'{n:064x}', 90_000 + n)
+             for n in range(NAME_PROOF_MAX_ENTRIES)]
+    history = older + [history_entry(TXID_NEW, 136_000)]
+    session = make_session(history)
+
+    result = await session.name_get_value_proof(SCRIPT_HASH)
+
+    assert [update['height'] for update in result[SCRIPT_HASH]] == [136_000]
+    assert session.daemon_request.await_count == 1
+    assert session.transaction_merkle.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_name_proof_oversized_response_stops_backend_expansion():
+    entry_count = 12
+    history = [history_entry(f'{n:064x}', 100_000 + n)
+               for n in range(entry_count)]
+    session = make_session(history)
+
+    # Size-model regression from c2ce5de: these are not claimed to be valid
+    # Namecoin transactions.  Formerly all twelve were expanded and the method
+    # returned 12,001,690 bytes despite Namecoin's 10,000,000-byte MAX_SEND.
+    async def oversized_transaction(method, *args):
+        assert method == 'getrawtransaction'
+        return '00' * 500_000
+
+    session.daemon_request.side_effect = oversized_transaction
+    with pytest.raises(RPCError, match='name proof response too large'):
+        await session.name_get_value_proof(SCRIPT_HASH)
+
+    # The tenth raw transaction crosses the budget.  Its Merkle proof and all
+    # remaining backend work are skipped rather than returning a partial chain.
+    assert session.daemon_request.await_count == 10
+    assert session.db.fs_block_hashes.await_count == 10
+    assert session.transaction_merkle.await_count == 9
     session.block_header.assert_not_awaited()
