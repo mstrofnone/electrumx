@@ -36,3 +36,9 @@ The result proves inclusion of the returned transactions and their update
 chain.  It does not by itself prove a latest value or the nonexistence of a
 name.  Clients must validate the raw name operations, update ordering,
 expiration boundary, and all proofs against one authenticated chain view.
+
+Servers enforce an update-count limit and a cumulative encoded-result byte
+budget.  A proof that exceeds either limit is rejected with an explicit RPC
+error; the server does not silently truncate the update chain.  The byte budget
+is checked before each update's backend expansion and again as its raw
+transaction and proof data become available.
