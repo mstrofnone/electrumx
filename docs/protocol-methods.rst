@@ -1282,6 +1282,8 @@ Returns a name resolution proof, suitable for low-latency (single round-trip) re
 
   The result proves inclusion of the returned transactions and their update chain.  It does not by itself prove a latest value or the nonexistence of a name.
 
+  Servers enforce an update-count limit and a cumulative encoded-result byte budget.  A proof that exceeds either limit is rejected with an explicit RPC error; the server does not silently truncate the update chain.  The byte budget is checked before each update's backend expansion and again as its raw transaction and proof data become available.
+
 **Example**::
 
   blockchain.name.get_value_proof(bdd490728e7f1cbea1836919db5e932cce651a82f5a13aa18a5267c979c95d3c, 518353)
