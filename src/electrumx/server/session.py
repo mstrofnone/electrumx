@@ -2097,8 +2097,25 @@ class NameIndexElectrumX(ElectrumX):
         if ptuple >= (1, 4, 3):
             self.request_handlers['blockchain.name.get_value_proof'] = self.name_get_value_proof
 
+    async def _name_transaction_get(self, tx_hash, height):
+        '''Return a raw transaction, scoped to its indexed block hash.'''
+        assert_tx_hash(tx_hash)
+        block_hashes = await self.db.fs_block_hashes(height, 1)
+        block_hash = hash_to_hex_str(block_hashes[0])
+        self.bump_cost(1.0)
+        return await self.daemon_request('getrawtransaction', tx_hash, False,
+                                         block_hash)
+
     async def name_get_value_proof(self, scripthash, cp_height=0):
-        history = await self.scripthash_get_history(scripthash)
+        cp_height = non_negative_integer(cp_height)
+        hashX = scripthash_to_hashX(scripthash)
+
+        # Name proofs contain confirmed history only.  Unlike the generic
+        # history endpoint, do not append mempool transactions here.
+        history, cost = await self.session_mgr.limited_history(hashX)
+        self.bump_cost(cost)
+        history = [{'tx_hash': hash_to_hex_str(tx_hash), 'height': height}
+                   for tx_hash, height in history]
 
         trimmed_history = []
         prev_height = None
@@ -2107,12 +2124,13 @@ class NameIndexElectrumX(ElectrumX):
             txid = update['tx_hash']
             height = update['height']
 
-            if (self.coin.NAME_EXPIRATION is not None
-                    and prev_height is not None
-                    and height < prev_height - self.coin.NAME_EXPIRATION):
-                break
+            if prev_height is not None:
+                expiration = self.coin.name_expiration(prev_height)
+                if (expiration is not None
+                        and prev_height - height >= expiration):
+                    break
 
-            tx = await self.transaction_get(txid)
+            tx = await self._name_transaction_get(txid, height)
             update['tx'] = tx
             del update['tx_hash']
 

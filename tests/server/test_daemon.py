@@ -331,6 +331,13 @@ async def test_getrawtransaction(daemon):
     assert await daemon.getrawtransaction(
         hex_hash, True) == verbose
 
+    # A block hash restricts the lookup to a particular block
+    block_hash = '01234567' * 8
+    daemon.session = ClientSessionGood(
+        ('getrawtransaction', [hex_hash, 0, block_hash], simple))
+    assert await daemon.getrawtransaction(
+        hex_hash, block_hash=block_hash) == simple
+
 
 @pytest.mark.asyncio
 async def test_protx(dash_daemon):

@@ -639,6 +639,11 @@ class NameIndexMixin(NameMixin):
     NAME_EXPIRATION = None
 
     @classmethod
+    def name_expiration(cls, height):
+        '''Return the name expiration depth at the given height.'''
+        return cls.NAME_EXPIRATION
+
+    @classmethod
     def build_name_index_script(cls, name):
         """Returns the script by which names are indexed"""
 
@@ -1194,6 +1199,14 @@ class Namecoin(NameIndexAuxPoWMixin, Coin):
     BLOCK_PROCESSOR = block_proc.NameIndexBlockProcessor
     NAME_EXPIRATION = 36_000
 
+    @classmethod
+    def name_expiration(cls, height):
+        if height < 24_000:
+            return 12_000
+        if height < 48_000:
+            return height - 12_000
+        return cls.NAME_EXPIRATION
+
     # Name opcodes
     OP_NAME_NEW = OpCodes.OP_1
     OP_NAME_FIRSTUPDATE = OpCodes.OP_2
@@ -1231,6 +1244,10 @@ class NamecoinRegtest(NamecoinTestnet):
     TX_COUNT = 1
     TX_COUNT_HEIGHT = 1
     NAME_EXPIRATION = 30
+
+    @classmethod
+    def name_expiration(cls, height):
+        return cls.NAME_EXPIRATION
 
 
 class Dogecoin(AuxPowMixin, Coin):
