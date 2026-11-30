@@ -11,6 +11,7 @@ import asyncio
 import codecs
 import datetime
 import itertools
+import json
 import math
 import os
 import ssl
@@ -1838,43 +1839,97 @@ class AuxPoWElectrumX(ElectrumX):
 
 
 class NameIndexElectrumX(ElectrumX):
+    NAME_PROOF_MAX_ENTRIES = 100
+
     def set_request_handlers(self, ptuple):
         super().set_request_handlers(ptuple)
 
         if ptuple >= (1, 4, 3):
             self.request_handlers['blockchain.name.get_value_proof'] = self.name_get_value_proof
 
+    async def _name_transaction_get(self, tx_hash, height):
+        '''Return a raw transaction, scoped to its indexed block hash.'''
+        assert_tx_hash(tx_hash)
+        block_hashes = await self.db.fs_block_hashes(height, 1)
+        block_hash = hash_to_hex_str(block_hashes[0])
+        self.bump_cost(1.0)
+        return await self.daemon_request('getrawtransaction', tx_hash, False,
+                                         block_hash)
+
     async def name_get_value_proof(self, scripthash, cp_height=0):
-        history = await self.scripthash_get_history(scripthash)
+        cp_height = non_negative_integer(cp_height)
+        hashX = scripthash_to_hashX(scripthash)
 
-        trimmed_history = []
+        # Name proofs contain confirmed history only.  Unlike the generic
+        # history endpoint, do not append mempool transactions here.
+        history, cost = await self.session_mgr.limited_history(hashX)
+        self.bump_cost(cost)
+        history = [{'tx_hash': hash_to_hex_str(tx_hash), 'height': height}
+                   for tx_hash, height in history]
+
+        # Determine the logical chain before expanding any transactions.  In
+        # particular, do not reject a long history whose older entries are
+        # already excluded by expiration or a checkpoint.
+        selected_history = []
         prev_height = None
-
         for update in history[::-1]:
+            height = update['height']
+            if prev_height is not None:
+                expiration = self.coin.name_expiration(prev_height)
+                if (expiration is not None
+                        and prev_height - height >= expiration):
+                    break
+
+            selected_history.append(update)
+            if len(selected_history) > self.NAME_PROOF_MAX_ENTRIES:
+                raise RPCError(
+                    BAD_REQUEST,
+                    f'name proof exceeds {self.NAME_PROOF_MAX_ENTRIES} update limit')
+
+            if height <= cp_height:
+                break
+            prev_height = height
+
+        max_response_size = self.env.max_send
+        response_size = len(json.dumps({scripthash: []}).encode())
+        trimmed_history = []
+
+        def check_response_size(update):
+            # The empty result already accounts for its object and list
+            # wrappers.  json.dumps uses a comma and space between list items.
+            separator_size = 2 if trimmed_history else 0
+            update_size = len(json.dumps(update).encode())
+            candidate_size = response_size + separator_size + update_size
+            if candidate_size > max_response_size:
+                raise RPCError(BAD_REQUEST, 'name proof response too large')
+            return candidate_size
+
+        for update in selected_history:
             txid = update['tx_hash']
             height = update['height']
 
-            if self.coin.NAME_EXPIRATION is not None and prev_height is not None and height < prev_height - self.coin.NAME_EXPIRATION:
-                break
+            # A minimal entry is a conservative lower bound.  Check it before
+            # any per-update backend work, and check again after the raw
+            # transaction arrives before constructing its Merkle proof.
+            entry = {'height': height, 'tx': '',
+                     'tx_merkle': {'merkle': [], 'pos': 0}}
+            check_response_size(entry)
 
-            tx = await(self.transaction_get(txid))
-            update['tx'] = tx
-            del update['tx_hash']
+            entry['tx'] = await self._name_transaction_get(txid, height)
+            check_response_size(entry)
 
             tx_merkle = await self.transaction_merkle(txid, height)
             del tx_merkle['block_height']
-            update['tx_merkle'] = tx_merkle
+            entry['tx_merkle'] = tx_merkle
 
             if height <= cp_height:
-                header = await self.block_header(height, cp_height)
-                update['header'] = header
+                # Do not expand a checkpoint header if the transaction proof
+                # alone has already exhausted the response budget.
+                check_response_size(entry)
+                entry['header'] = await self.block_header(height, cp_height)
 
-            trimmed_history.append(update)
-
-            if height <= cp_height:
-                break
-
-            prev_height = height
+            response_size = check_response_size(entry)
+            trimmed_history.append(entry)
 
         return {scripthash: trimmed_history}
 

@@ -2,7 +2,8 @@
 
 import pytest
 
-from electrumx.lib.coins import NameMixin
+from electrumx.lib.coins import (Namecoin, NamecoinRegtest,
+                                 NamecoinTestnet, NameIndexMixin, NameMixin)
 from electrumx.lib.script import OpCodes, Script
 
 
@@ -16,6 +17,29 @@ OP_NAME_UPDATE = OpCodes.OP_2
 OP_DROP = OpCodes.OP_DROP
 OP_2DROP = OpCodes.OP_2DROP
 DP_MULT = NameMixin.DATA_PUSH_MULTIPLE
+
+
+@pytest.mark.parametrize('coin', (Namecoin, NamecoinTestnet))
+@pytest.mark.parametrize('height,expected', (
+    (0, 12_000),
+    (23_999, 12_000),
+    (24_000, 12_000),
+    (24_001, 12_001),
+    (47_999, 35_999),
+    (48_000, 36_000),
+    (100_000, 36_000),
+))
+def test_namecoin_expiration(coin, height, expected):
+    assert coin.name_expiration(height) == expected
+
+
+@pytest.mark.parametrize('height', (0, 24_000, 48_000, 100_000))
+def test_namecoin_regtest_expiration(height):
+    assert NamecoinRegtest.name_expiration(height) == 30
+
+
+def test_name_index_has_no_expiration_by_default():
+    assert NameIndexMixin.name_expiration(100_000) is None
 
 
 def create_script(pattern, address_script):
