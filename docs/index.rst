@@ -59,6 +59,7 @@ Documentation
    HOWTO
    environment
    protocol
+   namecoin-spv-production
    peer_discovery
    rpc-interface
    architecture
