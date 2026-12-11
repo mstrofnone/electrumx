@@ -532,6 +532,12 @@ class DB:
         if headers_count != count:
             raise self.DBError(f'only got {headers_count:,d} headers starting '
                                f'at {height:,d}, not {count:,d}')
+        for index, header in enumerate(headers):
+            expected_len = self.header_len(height + index)
+            if len(header) != expected_len:
+                raise self.DBError(
+                    f'header at height {height + index:,d} has length '
+                    f'{len(header):,d}, expected {expected_len:,d}')
         return [self.coin.header_hash(header) for header in headers]
 
     def capture_name_proof_snapshot(self):

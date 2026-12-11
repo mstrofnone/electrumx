@@ -1,8 +1,10 @@
 import asyncio
+from unittest import mock
 
 import pytest
 from aiorpcx import RPCError
 
+from electrumx.lib.coins import Namecoin
 from electrumx.server.db import DB, NameHistoryItem
 from electrumx.lib.hash import hex_str_to_hash
 from tests.server.test_name_proof_session import (
@@ -173,5 +175,75 @@ async def test_missing_indexed_hash_during_expansion_is_snapshot_unstable(
     assert exc_info.value.message == 'snapshot_unstable'
     # The first entry was expanded, but no partial page is returned when the
     # second entry's indexed header is missing.
+    assert session.daemon_request.await_count == 1
+    assert session.transaction_merkle.await_count == 1
+
+
+def use_real_header_hashing(db, raw_headers, header_lengths):
+    db.coin = Namecoin
+    db.DBError = DB.DBError
+    db.header_len = mock.Mock(side_effect=header_lengths.__getitem__)
+    db.read_headers_array = mock.AsyncMock(
+        side_effect=lambda height, count: [raw_headers[height]])
+
+    async def fs_block_hashes(height, count):
+        return await DB.fs_block_hashes(db, height, count)
+
+    db.fs_block_hashes = mock.AsyncMock(side_effect=fs_block_hashes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('header_len,actual_length', (
+    (80, 0), (80, 79),
+    (240, 0), (240, 239),
+    (320, 0), (320, 319),
+))
+async def test_short_snapshot_header_is_unstable_never_reorged(
+        header_len, actual_length):
+    session, db = make_session(
+        make_items([100], first_tx_num=10), snapshot_height=120)
+    snapshot_height = db.snapshot.height
+    db.db_height = snapshot_height
+    use_real_header_hashing(
+        db, {snapshot_height: b'S' * actual_length},
+        {snapshot_height: header_len})
+    db.SnapshotReorged = DB.SnapshotReorged
+
+    async def validate_snapshot(snapshot):
+        return await DB.validate_name_proof_snapshot(db, snapshot)
+
+    db.validate_name_proof_snapshot = mock.AsyncMock(
+        side_effect=validate_snapshot)
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    assert exc_info.value.message == 'snapshot_unstable'
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('header_len,actual_length', (
+    (80, 0), (80, 79),
+    (240, 0), (240, 239),
+    (320, 0), (320, 319),
+))
+async def test_short_entry_header_is_unstable_without_partial_response(
+        header_len, actual_length):
+    session, db = make_session(
+        make_items([100, 99], first_tx_num=20), snapshot_height=120)
+    use_real_header_hashing(
+        db,
+        {100: b'H' * 80, 99: b'E' * actual_length},
+        {100: 80, 99: header_len})
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    assert exc_info.value.message == 'snapshot_unstable'
+    # The valid first entry was expanded, but the truncated second header
+    # prevents a bogus daemon lookup and no partial page escapes.
     assert session.daemon_request.await_count == 1
     assert session.transaction_merkle.await_count == 1

@@ -114,3 +114,33 @@ async def test_namecoin_header_batches(header_db, protocol, cp_height, payload):
     else:
         session._merkle_proof.assert_not_awaited()
     assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_fs_block_hashes_preserves_valid_auxpow_header_boundaries(header_db):
+    assert await header_db.fs_block_hashes(0, 4) == [
+        Namecoin.header_hash(header) for header in _HEADERS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('height,actual_length', (
+    (0, 0), (0, 79),
+    (1, 0), (1, 239),
+    (2, 0), (2, 319),
+))
+async def test_fs_block_hashes_rejects_short_auxpow_raw_headers(
+        header_db, height, actual_length):
+    raw = b''.join(_HEADERS)
+    expected_offset = header_db.header_offset(height)
+
+    def short_read(offset, size):
+        assert offset == expected_offset
+        assert size == header_db.header_len(height)
+        return raw[offset:offset + actual_length]
+
+    header_db.headers_file = SimpleNamespace(read=short_read)
+    header_db.coin = SimpleNamespace(header_hash=Mock())
+
+    with pytest.raises(DB.DBError, match=f'height {height:,d}'):
+        await header_db.fs_block_hashes(height, 1)
+    header_db.coin.header_hash.assert_not_called()
