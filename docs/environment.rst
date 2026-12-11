@@ -338,6 +338,16 @@ raise them.
   to get a tx mined. Being able to obtain such a raw tx might be part of the security
   requirements of a protocol.)
 
+For Namecoin name-value proof pagination, the advertised
+``namecoin_name_value_proof_page.hard_max_bytes`` is derived as
+:envvar:`MAX_SEND` minus a 1,024-byte JSON-RPC envelope reserve.  The
+default result-body budget is the smaller of 4,000,000 bytes and that
+derived cap.  There is no separate pagination-size environment variable;
+the transport's :envvar:`MAX_SEND` check remains the final backstop.
+Operators lowering :envvar:`MAX_SEND` also lower the largest page a client
+may request.  An individual update that cannot fit even an otherwise empty
+page fails explicitly rather than being truncated.
+
 .. envvar:: COST_SOFT_LIMIT
 .. envvar:: COST_HARD_LIMIT
 .. envvar:: REQUEST_SLEEP
