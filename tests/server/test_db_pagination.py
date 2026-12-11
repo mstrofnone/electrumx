@@ -100,6 +100,22 @@ async def test_reorg_strictly_above_snapshot_does_not_invalidate():
 
 
 @pytest.mark.asyncio
+async def test_continuation_recovers_previous_page_height_at_snapshot():
+    db = make_db()
+    snapshot = snapshot_for(db, 3)
+    db.history.get_txnums_reverse.return_value = history_result(
+        [], exhausted=True)
+    db.fs_tx_hash.return_value = (b'\x05' * 32, 2)
+
+    result = await db.name_proof_history(
+        HASHX, snapshot, before_tx_num=5, row_hint=2,
+        max_items=2, max_scanned=10, max_rows=10)
+
+    assert result.previous_height == 2
+    db.fs_tx_hash.assert_called_once_with(5)
+
+
+@pytest.mark.asyncio
 async def test_reorg_at_snapshot_is_explicit():
     db = make_db()
     snapshot = snapshot_for(db, 3)

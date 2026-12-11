@@ -77,6 +77,7 @@ class NameHistoryResult:
     exhausted: bool
     scanned: int
     rows: int
+    previous_height: int | None = None
 
 
 COMP_TXID_LEN = 4
@@ -574,6 +575,14 @@ class DB:
             if result.work_limited:
                 raise self.HistoryWorkLimit(result.scanned, result.rows)
 
+            previous_height = None
+            if row_hint is not None:
+                previous_hash, previous_height = self.fs_tx_hash(before_tx_num)
+                if (previous_hash is None
+                        or not 0 <= previous_height <= snapshot.height):
+                    raise self.SnapshotUnstable(
+                        'previous page position is unavailable at the snapshot')
+
             items = []
             for tx_num, flush_id in result.items:
                 if tx_num >= snapshot.tx_count:
@@ -587,7 +596,8 @@ class DB:
                 items.append(NameHistoryItem(
                     tx_hash, height, tx_num, flush_id))
             return NameHistoryResult(
-                items, result.exhausted, result.scanned, result.rows)
+                items, result.exhausted, result.scanned, result.rows,
+                previous_height)
 
         result = await run_in_thread(read_history)
         await self.validate_name_proof_snapshot(snapshot)
