@@ -56,6 +56,29 @@ class FlushData:
     tip: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class NameProofSnapshot:
+    height: int
+    block_hash: bytes
+    tx_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class NameHistoryItem:
+    tx_hash: bytes
+    height: int
+    tx_num: int
+    flush_id: int
+
+
+@dataclass(slots=True)
+class NameHistoryResult:
+    items: list[NameHistoryItem]
+    exhausted: bool
+    scanned: int
+    rows: int
+
+
 COMP_TXID_LEN = 4
 
 
@@ -72,6 +95,21 @@ class DB:
 
     class DBError(Exception):
         '''Raised on general DB errors generally indicating corruption.'''
+
+    class SnapshotReorged(DBError):
+        '''The indexed block at the pinned snapshot height changed.'''
+
+    class SnapshotUnstable(DBError):
+        '''Snapshot data is temporarily incomplete or being rolled back.'''
+
+    class HistoryWorkLimit(DBError):
+        '''A bounded history lookup exhausted its work allowance.'''
+
+        def __init__(self, scanned, rows):
+            super().__init__(
+                f'history work limit after {scanned} entries and {rows} rows')
+            self.scanned = scanned
+            self.rows = rows
 
     def __init__(self, env: 'Env'):
         self.logger = util.class_logger(__name__, self.__class__.__name__)
@@ -494,6 +532,66 @@ class DB:
             raise self.DBError(f'only got {headers_count:,d} headers starting '
                                f'at {height:,d}, not {count:,d}')
         return [self.coin.header_hash(header) for header in headers]
+
+    def capture_name_proof_snapshot(self):
+        '''Capture tip metadata without an intervening event-loop yield.'''
+        height = self.db_height
+        if (height < 0 or self.db_tip is None or self.tx_counts is None
+                or len(self.tx_counts) <= height):
+            raise self.SnapshotUnstable('name proof snapshot is unavailable')
+        return NameProofSnapshot(
+            height, self.db_tip, self.tx_counts[height])
+
+    async def validate_name_proof_snapshot(self, snapshot):
+        '''Require the pinned block to remain on the indexed chain.'''
+        if snapshot.height > self.db_height:
+            raise self.SnapshotUnstable('snapshot header is being rolled back')
+        try:
+            block_hashes = await self.fs_block_hashes(snapshot.height, 1)
+        except (self.DBError, IndexError, OSError) as exc:
+            raise self.SnapshotUnstable(
+                'snapshot header is temporarily unavailable') from exc
+        if len(block_hashes) != 1 or block_hashes[0] is None:
+            raise self.SnapshotUnstable('snapshot header is missing')
+        if block_hashes[0] != snapshot.block_hash:
+            raise self.SnapshotReorged('snapshot block was reorged')
+
+    async def name_proof_history(
+            self, hashX, snapshot, *, before_tx_num, row_hint,
+            max_items, max_scanned, max_rows,
+    ):
+        '''Resolve a bounded newest-first history at one chain snapshot.'''
+        if not 0 <= before_tx_num <= snapshot.tx_count:
+            raise ValueError('before_tx_num outside snapshot')
+
+        await self.validate_name_proof_snapshot(snapshot)
+
+        def read_history():
+            result = self.history.get_txnums_reverse(
+                hashX, before_tx_num=before_tx_num, row_hint=row_hint,
+                max_items=max_items, max_scanned=max_scanned,
+                max_rows=max_rows)
+            if result.work_limited:
+                raise self.HistoryWorkLimit(result.scanned, result.rows)
+
+            items = []
+            for tx_num, flush_id in result.items:
+                if tx_num >= snapshot.tx_count:
+                    raise self.SnapshotUnstable(
+                        'history exceeded the snapshot transaction bound')
+                tx_hash, height = self.fs_tx_hash(tx_num)
+                if (tx_hash is None or len(tx_hash) != 32
+                        or not 0 <= height <= snapshot.height):
+                    raise self.SnapshotUnstable(
+                        f'transaction {tx_num} is unavailable at the snapshot')
+                items.append(NameHistoryItem(
+                    tx_hash, height, tx_num, flush_id))
+            return NameHistoryResult(
+                items, result.exhausted, result.scanned, result.rows)
+
+        result = await run_in_thread(read_history)
+        await self.validate_name_proof_snapshot(snapshot)
+        return result
 
     async def limited_history(self, hashX, *, limit=1000):
         '''Return an unpruned, sorted list of (tx_hash, height) tuples of
