@@ -440,7 +440,12 @@ class DB:
 
     def dynamic_header_offset(self, height):
         assert not self.coin.STATIC_BLOCK_HEADERS
-        offset, = unpack_le_uint64(self.headers_offsets_file.read(height * 8, 8))
+        raw_offset = self.headers_offsets_file.read(height * 8, 8)
+        if len(raw_offset) != 8:
+            raise self.DBError(
+                f'header offset at height {height:,d} has length '
+                f'{len(raw_offset):,d}, expected 8')
+        offset, = unpack_le_uint64(raw_offset)
         return offset
 
     def dynamic_header_len(self, height):

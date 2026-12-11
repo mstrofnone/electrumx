@@ -5,8 +5,9 @@ import pytest
 from aiorpcx import RPCError
 
 from electrumx.lib.coins import Namecoin
-from electrumx.server.db import DB, NameHistoryItem
+from electrumx.server.db import DB, NameHistoryItem, NameProofSnapshot
 from electrumx.lib.hash import hex_str_to_hash
+from electrumx.lib.util import pack_le_uint64
 from tests.server.test_name_proof_session import (
     block_hash, get_page, make_items, make_session, txid,
 )
@@ -275,5 +276,87 @@ async def test_short_entry_header_is_unstable_without_partial_response(
     assert exc_info.value.message == 'snapshot_unstable'
     # The valid first entry was expanded, but the truncated second header
     # prevents a bogus daemon lookup and no partial page escapes.
+    assert session.daemon_request.await_count == 1
+    assert session.transaction_merkle.await_count == 1
+
+
+def use_real_dynamic_header_offsets(db, short_height):
+    snapshot = db.snapshot
+    db.coin = Namecoin
+    db.DBError = DB.DBError
+    db.SnapshotReorged = DB.SnapshotReorged
+    db.db_height = snapshot.height
+
+    def read_offset(position, size):
+        assert size == 8
+        height = position // 8
+        if height == short_height:
+            return b'\0' * 7
+        return pack_le_uint64(height * 80)
+
+    db.headers_offsets_file = mock.Mock()
+    db.headers_offsets_file.read.side_effect = read_offset
+    db.headers_file = mock.Mock()
+    db.headers_file.read.side_effect = (
+        lambda offset, size: bytes([offset // 80]) * size)
+    db.dynamic_header_offset = (
+        lambda height: DB.dynamic_header_offset(db, height))
+    db.dynamic_header_len = (
+        lambda height: DB.dynamic_header_len(db, height))
+    db.header_offset = db.dynamic_header_offset
+    db.header_len = db.dynamic_header_len
+
+    async def read_headers(start_height, count):
+        return await DB.read_headers(db, start_height, count)
+
+    async def read_headers_array(start_height, count):
+        return await DB.read_headers_array(db, start_height, count)
+
+    async def fs_block_hashes(height, count):
+        return await DB.fs_block_hashes(db, height, count)
+
+    async def validate_snapshot(current_snapshot):
+        return await DB.validate_name_proof_snapshot(db, current_snapshot)
+
+    db.read_headers = read_headers
+    db.read_headers_array = read_headers_array
+    db.fs_block_hashes = mock.AsyncMock(side_effect=fs_block_hashes)
+    db.validate_name_proof_snapshot = mock.AsyncMock(
+        side_effect=validate_snapshot)
+    raw_snapshot_header = bytes([snapshot.height]) * 80
+    db.snapshot = NameProofSnapshot(
+        snapshot.height, Namecoin.header_hash(raw_snapshot_header),
+        snapshot.tx_count)
+    db.capture_name_proof_snapshot.return_value = db.snapshot
+
+
+@pytest.mark.asyncio
+async def test_short_snapshot_dynamic_offset_is_snapshot_unstable():
+    session, db = make_session(
+        make_items([100], first_tx_num=10), snapshot_height=120)
+    use_real_dynamic_header_offsets(db, db.snapshot.height)
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    assert exc_info.value.message == 'snapshot_unstable'
+    session.daemon_request.assert_not_awaited()
+    session.transaction_merkle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_short_second_entry_dynamic_offset_has_no_partial_page():
+    items = make_items([100, 99], first_tx_num=20)
+    session, db = make_session(items, snapshot_height=120)
+    use_real_dynamic_header_offsets(db, items[1].height)
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    assert exc_info.value.message == 'snapshot_unstable'
+    # The first entry was expanded, but the second short offset prevents its
+    # daemon lookup and no partial page escapes.
     assert session.daemon_request.await_count == 1
     assert session.transaction_merkle.await_count == 1
