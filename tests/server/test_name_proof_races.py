@@ -6,7 +6,7 @@ from aiorpcx import RPCError
 from electrumx.server.db import DB, NameHistoryItem
 from electrumx.lib.hash import hex_str_to_hash
 from tests.server.test_name_proof_session import (
-    get_page, make_items, make_session, txid,
+    block_hash, get_page, make_items, make_session, txid,
 )
 
 
@@ -149,3 +149,29 @@ async def test_cancellation_during_history_read_is_not_work_limit_or_absence():
     with pytest.raises(asyncio.CancelledError):
         await task
     session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing_hashes', [[], [None], [b'\0' * 31]])
+async def test_missing_indexed_hash_during_expansion_is_snapshot_unstable(
+        missing_hashes):
+    items = make_items([100, 99], first_tx_num=20)
+    session, db = make_session(items, snapshot_height=120)
+
+    async def indexed_hashes(height, count):
+        assert count == 1
+        if height == 99:
+            return missing_hashes
+        return [block_hash(height)]
+
+    db.fs_block_hashes.side_effect = indexed_hashes
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    assert exc_info.value.message == 'snapshot_unstable'
+    # The first entry was expanded, but no partial page is returned when the
+    # second entry's indexed header is missing.
+    assert session.daemon_request.await_count == 1
+    assert session.transaction_merkle.await_count == 1

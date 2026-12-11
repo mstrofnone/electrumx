@@ -2121,6 +2121,10 @@ class NameIndexElectrumX(ElectrumX):
         assert_tx_hash(tx_hash)
         self.bump_cost(1.0)
         block_hashes = await self.db.fs_block_hashes(height, 1)
+        if (not block_hashes or len(block_hashes) != 1
+                or not isinstance(block_hashes[0], bytes)
+                or len(block_hashes[0]) != 32):
+            raise DB.DBError(f'indexed block hash unavailable at height {height}')
         block_hash = hash_to_hex_str(block_hashes[0])
         return await self.daemon_request('getrawtransaction', tx_hash, False,
                                          block_hash)
