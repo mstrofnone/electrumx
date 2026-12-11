@@ -1,0 +1,151 @@
+import asyncio
+
+import pytest
+from aiorpcx import RPCError
+
+from electrumx.server.db import DB, NameHistoryItem
+from electrumx.lib.hash import hex_str_to_hash
+from tests.server.test_name_proof_session import (
+    get_page, make_items, make_session, txid,
+)
+
+
+@pytest.mark.asyncio
+async def test_same_name_new_block_is_excluded_from_existing_snapshot():
+    items = make_items([100, 90], first_tx_num=30)
+    session, db = make_session(items, snapshot_height=120)
+    first = await get_page(session, max_entries=1)
+
+    new_item = NameHistoryItem(
+        hex_str_to_hash(f'{40:064x}'), 121, 40, 40)
+    db.items = [new_item] + db.items
+    db.by_tx_num[40] = new_item
+
+    final = await get_page(
+        session, cursor=first['next_cursor'], max_entries=1)
+
+    assert final['snapshot'] == first['snapshot']
+    assert final['complete'] is True
+    assert final['terminal'] == 'history_end'
+    assert [update['tx'] for update in final['updates']] == [
+        'raw-' + txid(items[1])]
+    assert 'raw-' + txid(new_item) not in [
+        update['tx'] for update in first['updates'] + final['updates']]
+    assert db.name_proof_history.await_args_list[-1].kwargs[
+        'before_tx_num'] == items[0].tx_num
+
+
+@pytest.mark.asyncio
+async def test_reorg_at_snapshot_after_prior_page_discards_continuation():
+    items = make_items([100, 99], first_tx_num=20)
+    session, db = make_session(items, snapshot_height=120)
+    first = await get_page(session, max_entries=1)
+    db.validate_name_proof_snapshot.side_effect = DB.SnapshotReorged(
+        'snapshot reorged')
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, cursor=first['next_cursor'], max_entries=1)
+
+    assert exc_info.value.code == -32041
+    # Only the prior page was expanded; the invalid continuation returns no
+    # partial response and performs no new daemon work.
+    assert session.daemon_request.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_reorg_during_backend_expansion_discards_whole_response():
+    items = make_items([100, 99], first_tx_num=20)
+    session, db = make_session(items, snapshot_height=120)
+    db.validate_name_proof_snapshot.side_effect = [
+        None, DB.SnapshotReorged('reorg during expansion')]
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32041
+    assert session.daemon_request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_snapshot_extension_does_not_invalidate_continuation():
+    items = make_items([100, 99], first_tx_num=20)
+    session, db = make_session(items, snapshot_height=120)
+    first = await get_page(session, max_entries=1)
+
+    async def extension_check(snapshot):
+        # A strict reorg above H is simulated by a new tip; H itself remains
+        # canonical, so validation succeeds without changing the page.
+        assert snapshot == db.snapshot
+    db.validate_name_proof_snapshot.side_effect = extension_check
+
+    final = await get_page(session, cursor=first['next_cursor'], max_entries=1)
+    assert final['snapshot'] == first['snapshot']
+    assert final['complete'] is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_of_inflight_daemon_call_leaves_no_partial_result():
+    items = make_items([100], first_tx_num=10)
+    session, _db = make_session(items, snapshot_height=120)
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def hanging_daemon(method, *args):
+        started.set()
+        await blocker.wait()
+        raise AssertionError('unreachable')
+
+    session.daemon_request.side_effect = hanging_daemon
+    task = asyncio.create_task(get_page(session))
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.done()
+    assert task.cancelled()
+    session.transaction_merkle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_external_timeout_cancels_work_without_partial_final_page():
+    items = make_items([100], first_tx_num=10)
+    session, _db = make_session(items, snapshot_height=120)
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def hanging_daemon(method, *args):
+        started.set()
+        await blocker.wait()
+        raise AssertionError('unreachable')
+
+    session.daemon_request.side_effect = hanging_daemon
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(get_page(session), timeout=0.02)
+
+    assert started.is_set()
+    session.transaction_merkle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_history_read_is_not_work_limit_or_absence():
+    items = make_items([100], first_tx_num=10)
+    session, db = make_session(items, snapshot_height=120)
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def hanging_history(*args, **kwargs):
+        started.set()
+        await blocker.wait()
+        raise AssertionError('unreachable')
+
+    db.name_proof_history.side_effect = hanging_history
+    task = asyncio.create_task(get_page(session))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    session.daemon_request.assert_not_awaited()
