@@ -238,8 +238,8 @@ class History:
     @staticmethod
     def _row_txnums(hist):
         txnum_padding = bytes(8 - TXNUM_LEN)
-        return array('Q', b''.join(
-            item + txnum_padding
+        return array('Q', (
+            unpack_le_uint64(item + txnum_padding)[0]
             for item in util.chunks(hist, TXNUM_LEN)
         ))
 

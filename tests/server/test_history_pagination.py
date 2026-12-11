@@ -2,6 +2,7 @@ import random
 
 import pytest
 
+import electrumx.server.history as history_module
 from electrumx.lib.hash import HASHX_LEN
 from electrumx.lib.util import pack_be_uint16, pack_le_uint64
 from electrumx.server.history import History
@@ -59,6 +60,66 @@ def test_forward_reverse_equivalence_and_row_boundaries(history):
 
     result = reverse(history, 6)
     assert result.items == [(5, 4), (4, 1), (3, 1), (2, 0), (1, 0), (0, 0)]
+
+
+def big_endian_array(typecode, initializer=()):
+    """Emulate array('Q', bytes) byte interpretation, not a BE runtime."""
+    assert typecode == 'Q'
+    if isinstance(initializer, (bytes, bytearray)):
+        raw = initializer
+        initializer = (
+            int.from_bytes(raw[offset:offset + 8], 'big')
+            for offset in range(0, len(raw), 8))
+    return list(initializer)
+
+
+def test_row_txnums_explicit_little_endian_vector(monkeypatch):
+    raw = bytes.fromhex(
+        '0000000000'  # 0
+        '0100000000'  # 1
+        '0201000000'  # 258
+        '0504030201'  # 0x0102030405
+        'ffffffffff'  # 2**40 - 1
+    )
+    expected = [0, 1, 258, 0x0102030405, 2**40 - 1]
+    padded = b''.join(
+        raw[offset:offset + 5] + b'\0' * 3
+        for offset in range(0, len(raw), 5))
+    assert big_endian_array('Q', padded) != expected
+
+    monkeypatch.setattr(history_module, 'array', big_endian_array)
+
+    assert list(History._row_txnums(raw)) == expected
+
+
+def test_forward_reverse_equivalence_with_big_endian_array_emulation(
+        history, monkeypatch):
+    monkeypatch.setattr(history_module, 'array', big_endian_array)
+    rows = [
+        (0, [0, 1, 258]),
+        (1, [2**32, 0x0102030405, 0x0102030406]),
+        (4, [2**40 - 2, 2**40 - 1]),
+    ]
+    put_rows(history, rows)
+    forward = list(history.get_txnums(HASHX, limit=None))
+
+    for before in (0, 1, 2, 259, 2**32, 0x0102030406, 2**40):
+        result = reverse(history, before)
+        expected = [tx_num for tx_num in forward if tx_num < before][::-1]
+        assert [tx_num for tx_num, _ in result.items] == expected
+        assert result.exhausted is True
+        assert result.work_limited is False
+        assert result.scanned == len(expected)
+
+    first = history.get_txnums_reverse(
+        HASHX, before_tx_num=2**40, max_items=3,
+        max_scanned=1000, max_rows=1000)
+    continuation = history.get_txnums_reverse(
+        HASHX, before_tx_num=first.items[-1][0],
+        row_hint=first.items[-1][1], max_items=1000,
+        max_scanned=1000, max_rows=1000)
+    assert [tx_num for tx_num, _ in first.items + continuation.items] == \
+        forward[::-1]
 
 
 def test_item_bound_is_not_exhaustion_and_pages_make_progress(history):
