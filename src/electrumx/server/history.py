@@ -13,6 +13,7 @@ import bisect
 import time
 from array import array
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Type, Optional
 
 import electrumx.lib.util as util
@@ -26,6 +27,16 @@ if TYPE_CHECKING:
 
 TXNUM_LEN = 5
 FLUSHID_LEN = 2
+
+
+@dataclass(slots=True)
+class ReverseHistoryResult:
+    '''A bounded newest-first history lookup.'''
+    items: list[tuple[int, int]]
+    exhausted: bool
+    scanned: int
+    rows: int
+    work_limited: bool
 
 
 class History:
@@ -223,6 +234,95 @@ class History:
                 tx_num, = unpack_le_uint64(tx_numb + txnum_padding)
                 yield tx_num
                 limit -= 1
+
+    @staticmethod
+    def _row_txnums(hist):
+        txnum_padding = bytes(8 - TXNUM_LEN)
+        return array('Q', b''.join(
+            item + txnum_padding
+            for item in util.chunks(hist, TXNUM_LEN)
+        ))
+
+    def get_txnums_reverse(
+            self, hashX, *, before_tx_num, row_hint=None,
+            max_items, max_scanned, max_rows,
+    ):
+        '''Return a bounded newest-first lookup below ``before_tx_num``.
+
+        Items are ``(tx_num, source_flush_id)`` pairs.  ``exhausted`` is
+        true only after the prefix iterator reaches the beginning of the
+        history.  Reaching an item, scan or row bound is never exhaustion.
+        A row hint is only an optimization: it is accepted when the hinted
+        row still contains the exclusive position, otherwise the lookup
+        falls back to a bounded full reverse search.
+        '''
+        if max_items <= 0:
+            raise ValueError('max_items must be positive')
+        if max_scanned < 0 or max_rows < 0:
+            raise ValueError('work limits must be nonnegative')
+
+        items = []
+        scanned = 0
+        rows_read = 0
+        exhausted = False
+        work_limited = False
+        key_len = HASHX_LEN + FLUSHID_LEN
+        iterator = self.db.iterator(prefix=hashX, reverse=True)
+        checking_hint = row_hint is not None
+        if checking_hint:
+            # Reverse seek is exclusive.  The trailing zero sorts directly
+            # after the two-byte row key without reaching the next row.
+            iterator.seek(hashX + pack_be_uint16(row_hint) + b'\0')
+
+        while True:
+            try:
+                key, hist = next(iterator)
+            except StopIteration:
+                if checking_hint:
+                    # A missing hint can seek before the first row.  That is
+                    # not proof that the unbounded history is empty.
+                    checking_hint = False
+                    iterator = self.db.iterator(prefix=hashX, reverse=True)
+                    continue
+                exhausted = True
+                break
+
+            if rows_read >= max_rows:
+                work_limited = True
+                break
+            rows_read += 1
+
+            valid_row = len(key) == key_len and key.startswith(hashX)
+            flush_id = (unpack_be_uint16_from(key[-FLUSHID_LEN:])[0]
+                        if valid_row else None)
+            tx_nums = self._row_txnums(hist) if valid_row else array('Q')
+            position = bisect.bisect_left(tx_nums, before_tx_num)
+
+            if checking_hint:
+                checking_hint = False
+                hint_valid = (
+                    flush_id == row_hint
+                    and position < len(tx_nums)
+                    and tx_nums[position] == before_tx_num
+                )
+                if not hint_valid:
+                    iterator = self.db.iterator(prefix=hashX, reverse=True)
+                    continue
+
+            for index in range(position - 1, -1, -1):
+                if scanned >= max_scanned:
+                    work_limited = True
+                    break
+                scanned += 1
+                items.append((tx_nums[index], flush_id))
+                if len(items) >= max_items:
+                    return ReverseHistoryResult(
+                        items, False, scanned, rows_read, False)
+            if work_limited:
+                break
+
+        return ReverseHistoryResult(
+            items, exhausted, scanned, rows_read, work_limited)
 
     #
     # History compaction
