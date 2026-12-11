@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest import mock
 
@@ -6,8 +7,10 @@ from aiorpcx import RPCError
 
 from electrumx.lib.coins import Namecoin
 from electrumx.lib.hash import hash_to_hex_str, hex_str_to_hash
-from electrumx.server.db import NameHistoryItem, NameHistoryResult, NameProofSnapshot
-from electrumx.server.name_proof import NameProofCursor, encode_cursor
+from electrumx.server.db import DB, NameHistoryItem, NameHistoryResult, NameProofSnapshot
+from electrumx.server.name_proof import (
+    NameProofCursor, encode_cursor, encoded_result_size, make_page,
+)
 from electrumx.server.session import ElectrumX, NameIndexElectrumX
 
 
@@ -93,13 +96,13 @@ def make_session(items, *, snapshot_height=None, tx_count=None,
     async def daemon_request(method, *args):
         assert method == 'getrawtransaction'
         value = raw_overrides.get(args[0], 'raw-' + args[0])
-        if isinstance(value, Exception):
+        if isinstance(value, BaseException):
             raise value
         return value
 
     async def transaction_merkle(txid_, height):
         value = merkle_overrides.get(txid_)
-        if isinstance(value, Exception):
+        if isinstance(value, BaseException):
             raise value
         return {
             'block_height': height,
@@ -323,3 +326,281 @@ async def test_raw_transactions_are_scoped_to_snapshot_indexed_blocks():
     session.daemon_request.assert_awaited_once_with(
         'getrawtransaction', txid(items[0]), False, block_hash_hex(100))
     db.fs_block_hashes.assert_awaited_once_with(100, 1)
+
+
+@pytest.mark.asyncio
+async def test_first_empty_history_is_server_purported_absence_only():
+    session, _db = make_session([], snapshot_height=200, tx_count=1)
+
+    page = await get_page(session)
+
+    assert page['updates'] == []
+    assert page['complete'] is True
+    assert page['terminal'] == 'history_end'
+    assert page['next_cursor'] is None
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_empty_continuation_history_end_is_rejected_as_invalid_cursor():
+    items = make_items([100], first_tx_num=10)
+    session, db = make_session(items, snapshot_height=120)
+    cursor = encode_cursor(NameProofCursor(
+        genesis_hash=Namecoin.GENESIS_HASH,
+        scripthash=SCRIPT_HASH,
+        cp_height=0,
+        snapshot_height=120,
+        snapshot_hash=block_hash_hex(120),
+        snapshot_tx_count=11,
+        before_tx_num=10,
+        row_hint=10,
+    ))
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, cursor=cursor)
+    assert exc_info.value.code == -32040
+    assert db.name_proof_history.await_count == 1
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_full_history_ending_page_is_final_without_empty_continuation():
+    items = make_items([100, 99], first_tx_num=20)
+    session, _db = make_session(items, snapshot_height=120)
+
+    page = await get_page(session, max_entries=2)
+
+    assert len(page['updates']) == 2
+    assert page['complete'] is True
+    assert page['terminal'] == 'history_end'
+    assert page['next_cursor'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('options', [
+    {'unknown': 1},
+    {'max_entries': True},
+    {'max_entries': 0},
+    {'max_entries': 101},
+    {'max_bytes': 1.0},
+    {'max_bytes': 0},
+    {'cp_height': -1},
+])
+async def test_malformed_options_are_rejected_before_any_db_work(options):
+    session, db = make_session(make_items([100]))
+
+    with pytest.raises(RPCError) as exc_info:
+        await session.name_get_value_proof_page(SCRIPT_HASH, options)
+    assert exc_info.value.code == 1
+    db.capture_name_proof_snapshot.assert_not_called()
+    db.name_proof_history.assert_not_awaited()
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invalid_scripthash_cursor_and_checkpoint_precede_history_work():
+    session, db = make_session(make_items([100], first_tx_num=10), snapshot_height=120)
+
+    with pytest.raises(RPCError) as exc_info:
+        await session.name_get_value_proof_page('not-a-hash', {})
+    assert exc_info.value.code == 1
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, cursor='not-a-cursor')
+    assert exc_info.value.code == -32040
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, cp_height=121)
+    assert exc_info.value.code == 1
+
+    db.name_proof_history.assert_not_awaited()
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_complete_result_byte_boundary_is_exact():
+    items = make_items([100], first_tx_num=10)
+    baseline_session, _db = make_session(items, snapshot_height=120)
+    baseline = await get_page(baseline_session)
+    size = len(json.dumps(baseline).encode())
+
+    exact_session, _db = make_session(items, snapshot_height=120)
+    exact = await get_page(exact_session, max_bytes=size)
+    assert exact == baseline
+
+    small_session, _db = make_session(items, snapshot_height=120)
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(small_session, max_bytes=size - 1)
+    assert exc_info.value.code == -32043
+    assert small_session.transaction_merkle.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_tiny_budget_rejects_first_entry_before_backend_expansion():
+    items = make_items([100], first_tx_num=10)
+    session, _db = make_session(items, snapshot_height=120)
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, max_bytes=1)
+
+    assert exc_info.value.code == -32043
+    session.daemon_request.assert_not_awaited()
+    session.transaction_merkle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_oversized_later_raw_entry_returns_prior_page_without_advancing():
+    items = make_items([100, 99], first_tx_num=20)
+    first_session, _db = make_session(items, snapshot_height=120)
+    first_page = await get_page(first_session, max_entries=1)
+
+    minimal_second = {
+        'height': 99,
+        'tx': '',
+        'tx_merkle': {'merkle': [], 'pos': 0},
+    }
+    minimal_final = make_page(
+        SCRIPT_HASH, 0, None, (120, block_hash_hex(120)),
+        first_page['updates'] + [minimal_second],
+        complete=True, terminal='history_end', next_cursor=None)
+    budget = max(encoded_result_size(minimal_final),
+                 encoded_result_size(first_page))
+    assert encoded_result_size(first_page) <= budget
+
+    session, _db = make_session(
+        items, snapshot_height=120,
+        raw_overrides={txid(items[1]): '00' * 100_000})
+    page = await get_page(session, max_entries=2, max_bytes=budget)
+
+    assert page == first_page
+    assert page['complete'] is False
+    assert page['next_cursor'] == first_page['next_cursor']
+    assert session.daemon_request.await_count == 2
+    assert session.transaction_merkle.await_count == 1
+
+    retry = await get_page(session, max_entries=2, max_bytes=budget)
+    assert retry == first_page
+
+
+@pytest.mark.asyncio
+async def test_oversized_first_raw_entry_is_entry_too_large_not_a_skipped_page():
+    items = make_items([100], first_tx_num=10)
+    baseline_session, _db = make_session(items, snapshot_height=120)
+    baseline = await get_page(baseline_session)
+    without_raw = dict(baseline['updates'][0], tx='')
+    budget = encoded_result_size(dict(baseline, updates=[without_raw]))
+
+    session, _db = make_session(
+        items, snapshot_height=120,
+        raw_overrides={txid(items[0]): '00' * 100_000})
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, max_bytes=budget)
+
+    assert exc_info.value.code == -32043
+    assert session.daemon_request.await_count == 1
+    session.transaction_merkle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_header_is_not_expanded_after_tx_proof_overflow():
+    items = make_items([100], first_tx_num=10)
+    baseline_session, _db = make_session(items, snapshot_height=120)
+    baseline = await get_page(baseline_session, cp_height=100)
+    without_header = dict(baseline['updates'][0])
+    del without_header['header']
+    no_header_size = encoded_result_size(dict(baseline, updates=[without_header]))
+
+    session, _db = make_session(items, snapshot_height=120)
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session, cp_height=100, max_bytes=no_header_size - 1)
+    assert exc_info.value.code == -32043
+    session.block_header.assert_not_awaited()
+
+    header_session, _db = make_session(items, snapshot_height=120)
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(header_session, cp_height=100, max_bytes=no_header_size)
+    assert exc_info.value.code == -32043
+    header_session.block_header.assert_awaited_once_with(100, 100)
+
+
+@pytest.mark.asyncio
+async def test_daemon_failure_after_prior_entries_never_returns_partial_final():
+    items = make_items([100, 99], first_tx_num=20)
+    session, _db = make_session(
+        items, snapshot_height=120,
+        raw_overrides={txid(items[1]): RPCError(2, 'daemon failed')})
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == 2
+    assert session.daemon_request.await_count == 2
+    assert session.transaction_merkle.await_count == 1
+    session.bump_cost.assert_any_call(1.0)
+
+
+@pytest.mark.asyncio
+async def test_merkle_inconsistency_is_snapshot_unstable_and_precharged():
+    items = make_items([100], first_tx_num=10)
+    session, _db = make_session(
+        items, snapshot_height=120,
+        merkle_overrides={txid(items[0]): RPCError(1, 'tx missing from block')})
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    session.bump_cost.assert_any_call(0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error,code', [
+    (DB.HistoryWorkLimit(10, 2), -32044),
+    (DB.SnapshotReorged('reorged'), -32041),
+    (DB.SnapshotUnstable('unstable'), -32042),
+])
+async def test_history_errors_keep_distinct_application_codes(error, code):
+    session, db = make_session(make_items([100]))
+    db.history_error = error
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == code
+    assert session.bump_cost.call_args_list[0] == mock.call(
+        session.NAME_PROOF_PAGE_HISTORY_COST)
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_reorg_before_expansion_discards_page():
+    session, db = make_session(make_items([100]))
+    db.validate_name_proof_snapshot.side_effect = DB.SnapshotReorged('reorged')
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32041
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_raw_block_hash_failure_is_charged_and_snapshot_unstable():
+    session, db = make_session(make_items([100]))
+    db.fs_block_hashes.side_effect = DB.DBError('header unavailable')
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    session.bump_cost.assert_any_call(1.0)
+    session.daemon_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_propagates_without_error_or_absence_conversion():
+    items = make_items([100], first_tx_num=10)
+    session, _db = make_session(
+        items,
+        raw_overrides={txid(items[0]): asyncio.CancelledError()})
+
+    with pytest.raises(asyncio.CancelledError):
+        await get_page(session)
