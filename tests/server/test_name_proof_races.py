@@ -179,6 +179,36 @@ async def test_missing_indexed_hash_during_expansion_is_snapshot_unstable(
     assert session.transaction_merkle.await_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('header_error', [
+    DB.DBError('header database failed'),
+    IndexError('header index failed'),
+    OSError('header read failed'),
+])
+async def test_entry_indexed_header_failure_is_unstable_without_partial_page(
+        header_error):
+    items = make_items([100, 99], first_tx_num=20)
+    session, db = make_session(items, snapshot_height=120)
+
+    async def indexed_hashes(height, count):
+        assert count == 1
+        if height == 99:
+            raise header_error
+        return [block_hash(height)]
+
+    db.fs_block_hashes.side_effect = indexed_hashes
+
+    with pytest.raises(RPCError) as exc_info:
+        await get_page(session)
+
+    assert exc_info.value.code == -32042
+    assert exc_info.value.message == 'snapshot_unstable'
+    # The first entry was expanded, but the second indexed-header failure
+    # prevents its daemon lookup and no partial page escapes.
+    assert session.daemon_request.await_count == 1
+    assert session.transaction_merkle.await_count == 1
+
+
 def use_real_header_hashing(db, raw_headers, header_lengths):
     db.coin = Namecoin
     db.DBError = DB.DBError

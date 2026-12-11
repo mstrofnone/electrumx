@@ -2120,7 +2120,11 @@ class NameIndexElectrumX(ElectrumX):
         '''Return a raw transaction, scoped to its indexed block hash.'''
         assert_tx_hash(tx_hash)
         self.bump_cost(1.0)
-        block_hashes = await self.db.fs_block_hashes(height, 1)
+        try:
+            block_hashes = await self.db.fs_block_hashes(height, 1)
+        except (DB.DBError, IndexError, OSError) as error:
+            raise DB.DBError(
+                f'indexed block header read failed at height {height}') from error
         if (not block_hashes or len(block_hashes) != 1
                 or not isinstance(block_hashes[0], bytes)
                 or len(block_hashes[0]) != 32):
