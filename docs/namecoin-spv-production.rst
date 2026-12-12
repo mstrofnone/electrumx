@@ -45,6 +45,24 @@ but the daemon must still be able to retrieve every referenced block.  Normal
 ElectrumX database, daemon, and service configuration requirements continue to
 apply; selecting this source revision does not configure or deploy a server.
 
+
+Deployments that include the pagination extension also expose
+``blockchain.name.get_value_proof_page`` at protocol 1.4.3 and later, but
+only when ``server.features`` contains a valid
+``namecoin_name_value_proof_page`` version 1 capability.  The protocol
+version by itself does not advertise support.  The extension uses bounded
+whole-entry pages, canonical stateless cursors and a pinned height/block
+hash/transaction-count snapshot.  Chain extension is permitted; a reorg at
+or below that snapshot requires a fresh operation.  Its transport-derived
+page cap and operator configuration are described in the environment and
+protocol documents.
+
+The original ``blockchain.name.get_value_proof`` response and behavior are
+unchanged, including its monolithic response, 100-entry limit and explicit
+byte-limit errors.  Pagination is an availability improvement for long
+histories, not a replacement proof type and not a reason to raise the
+negotiated Electrum protocol maximum.
+
 Trust model and proof limits
 ----------------------------
 
@@ -65,6 +83,24 @@ The server rejects a selected proof chain that exceeds 100 updates or its
 cumulative encoded-response byte budget.  It returns an explicit RPC error
 instead of silently truncating the chain.  Clients must not interpret that
 error as name absence or accept an incomplete prefix as authoritative.
+
+
+Pagination does not change this trust boundary.  A sequence with
+``complete=true`` means only that the server reached its selected
+``history_end``, ``expired_gap`` or ``checkpoint`` terminal at the pinned
+snapshot.  It does not establish latest value or active-state absence.  An
+empty first ``history_end`` page is only server-purported absence, just like
+the legacy empty result.  An ``expired_gap`` terminal never waives client
+verification of the oldest returned FIRSTUPDATE/checkpoint anchor.
+
+Clients must keep pages within one operation and reject mixed snapshots,
+cursor sequences or interfaces.  They must verify transaction inclusion and
+Merkle positions, including same-block ordering, before relying on
+transaction order.  Work limits, invalid snapshots, oversized entries,
+backend errors, timeouts and cancellation make the proof unavailable; none
+may be converted into absence or a successful partial final page.  Stopping
+before a verified terminal likewise provides no oldest-anchor or absence
+claim.
 
 Reproducibility scope
 ---------------------

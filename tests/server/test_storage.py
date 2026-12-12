@@ -153,6 +153,20 @@ def test_iterator_seek(db):
     assert list(it) == []
 
 
+def test_iterator_reverse_seek_after_row_key_includes_that_row(db):
+    db.put(b"row\x00\x00", b"zero")
+    db.put(b"row\x00\x01", b"one")
+    db.put(b"row\x00\x02", b"two")
+
+    it = db.iterator(prefix=b"row", reverse=True)
+    it.seek(b"row\x00\x01\x00")
+
+    assert list(it) == [
+        (b"row\x00\x01", b"one"),
+        (b"row\x00\x00", b"zero"),
+    ]
+
+
 def test_close(db):
     db.put(b"a", b"b")
     db.close()

@@ -36,10 +36,17 @@ from electrumx.lib.hash import (HASHX_LEN, Base58Error, hash_to_hex_str,
 from electrumx.lib.merkle import MerkleCache
 from electrumx.lib.text import sessions_lines
 from electrumx.server.daemon import DaemonError
+from electrumx.server.db import DB, NameProofSnapshot
+from electrumx.server.name_proof import (
+    ENTRY_TOO_LARGE, INVALID_CURSOR, MAX_ROWS, MAX_SCANNED,
+    SNAPSHOT_REORGED, SNAPSHOT_UNSTABLE, WORK_LIMIT,
+    NameProofCursor, decode_cursor, encode_cursor, encoded_result_size,
+    make_page, name_proof_error, page_feature, parse_options,
+    result_body_allowance,
+)
 from electrumx.server.transport import PaddedRSTransport
 
 if TYPE_CHECKING:
-    from electrumx.server.db import DB
     from electrumx.server.env import Env
     from electrumx.server.block_processor import BlockProcessor
     from electrumx.server.daemon import Daemon
@@ -2093,21 +2100,239 @@ class AuxPoWElectrumX(ElectrumX):
 
 class NameIndexElectrumX(ElectrumX):
     NAME_PROOF_MAX_ENTRIES = 100
+    NAME_PROOF_PAGE_HISTORY_COST = 0.1 + MAX_SCANNED * 0.001 + MAX_ROWS * 0.01
+
+    @classmethod
+    def server_features(cls, env):
+        features = super().server_features(env)
+        features['namecoin_name_value_proof_page'] = page_feature(env.max_send)
+        return features
 
     def set_request_handlers(self, ptuple):
         super().set_request_handlers(ptuple)
 
         if ptuple >= (1, 4, 3):
             self.request_handlers['blockchain.name.get_value_proof'] = self.name_get_value_proof
+            self.request_handlers[
+                'blockchain.name.get_value_proof_page'] = self.name_get_value_proof_page
 
     async def _name_transaction_get(self, tx_hash, height):
         '''Return a raw transaction, scoped to its indexed block hash.'''
         assert_tx_hash(tx_hash)
-        block_hashes = await self.db.fs_block_hashes(height, 1)
-        block_hash = hash_to_hex_str(block_hashes[0])
         self.bump_cost(1.0)
+        try:
+            block_hashes = await self.db.fs_block_hashes(height, 1)
+        except (DB.DBError, IndexError, OSError) as error:
+            raise DB.DBError(
+                f'indexed block header read failed at height {height}') from error
+        if (not block_hashes or len(block_hashes) != 1
+                or not isinstance(block_hashes[0], bytes)
+                or len(block_hashes[0]) != 32):
+            raise DB.DBError(f'indexed block hash unavailable at height {height}')
+        block_hash = hash_to_hex_str(block_hashes[0])
         return await self.daemon_request('getrawtransaction', tx_hash, False,
                                          block_hash)
+
+    @staticmethod
+    def _raise_name_proof_db_error(error):
+        if isinstance(error, DB.SnapshotReorged):
+            raise name_proof_error(SNAPSHOT_REORGED) from error
+        if isinstance(error, DB.SnapshotUnstable):
+            raise name_proof_error(SNAPSHOT_UNSTABLE) from error
+        if isinstance(error, DB.HistoryWorkLimit):
+            raise name_proof_error(WORK_LIMIT) from error
+        raise error
+
+    async def _validate_name_proof_page_snapshot(self, snapshot):
+        self.bump_cost(0.1)
+        try:
+            await self.db.validate_name_proof_snapshot(snapshot)
+        except (DB.SnapshotReorged, DB.SnapshotUnstable) as error:
+            self._raise_name_proof_db_error(error)
+
+    def _name_proof_next_cursor(self, scripthash, cp_height, snapshot, item):
+        return encode_cursor(NameProofCursor(
+            genesis_hash=self.coin.GENESIS_HASH,
+            scripthash=scripthash,
+            cp_height=cp_height,
+            snapshot_height=snapshot.height,
+            snapshot_hash=hash_to_hex_str(snapshot.block_hash),
+            snapshot_tx_count=snapshot.tx_count,
+            before_tx_num=item.tx_num,
+            row_hint=item.flush_id,
+        ))
+
+    def _select_name_proof_page(self, history, cp_height, max_entries, continuation):
+        items = history.items
+        if not items:
+            if continuation:
+                # Such a cursor is never emitted: full history-ending pages
+                # are marked final using the lookahead.
+                raise name_proof_error(INVALID_CURSOR)
+            return [], 'history_end'
+
+        selected = []
+        terminal = None
+        newer_height = history.previous_height
+        for item in items:
+            if newer_height is not None:
+                expiration = self.coin.name_expiration(newer_height)
+                if (expiration is not None
+                        and newer_height - item.height >= expiration):
+                    terminal = 'expired_gap'
+                    break
+
+            selected.append(item)
+            if item.height <= cp_height:
+                terminal = 'checkpoint'
+                break
+            newer_height = item.height
+
+            if len(selected) >= max_entries:
+                if len(items) == max_entries and history.exhausted:
+                    terminal = 'history_end'
+                break
+        else:
+            if history.exhausted:
+                terminal = 'history_end'
+
+        return selected, terminal
+
+    async def name_get_value_proof_page(self, scripthash, options=None):
+        '''Return one whole-entry page at a stable indexed-chain snapshot.'''
+        hashX = scripthash_to_hashX(scripthash)
+        hard_max_bytes = result_body_allowance(self.env.max_send)
+        options = parse_options(options, hard_max_bytes=hard_max_bytes)
+        request_cursor = options.cursor
+
+        try:
+            if request_cursor is None:
+                snapshot = self.db.capture_name_proof_snapshot()
+                before_tx_num = snapshot.tx_count
+                row_hint = None
+            else:
+                cursor = decode_cursor(
+                    request_cursor, genesis_hash=self.coin.GENESIS_HASH,
+                    scripthash=scripthash, cp_height=options.cp_height)
+                snapshot = NameProofSnapshot(
+                    cursor.snapshot_height, hex_str_to_hash(cursor.snapshot_hash),
+                    cursor.snapshot_tx_count)
+                before_tx_num = cursor.before_tx_num
+                row_hint = cursor.row_hint
+            if options.cp_height > snapshot.height:
+                raise RPCError(BAD_REQUEST, 'cp_height exceeds snapshot height')
+
+            self.bump_cost(self.NAME_PROOF_PAGE_HISTORY_COST)
+            history = await self.db.name_proof_history(
+                hashX, snapshot, before_tx_num=before_tx_num, row_hint=row_hint,
+                max_items=options.max_entries + 1, max_scanned=MAX_SCANNED,
+                max_rows=MAX_ROWS)
+        except (DB.SnapshotReorged, DB.SnapshotUnstable,
+                DB.HistoryWorkLimit) as error:
+            self._raise_name_proof_db_error(error)
+
+        selected, terminal = self._select_name_proof_page(
+            history, options.cp_height, options.max_entries,
+            continuation=request_cursor is not None)
+        snapshot_pair = (snapshot.height, hash_to_hex_str(snapshot.block_hash))
+
+        await self._validate_name_proof_page_snapshot(snapshot)
+
+        if not selected:
+            page = make_page(
+                scripthash, options.cp_height, request_cursor, snapshot_pair, [],
+                complete=True, terminal=terminal, next_cursor=None)
+            if encoded_result_size(page) > options.max_bytes:
+                raise name_proof_error(ENTRY_TOO_LARGE)
+            await self._validate_name_proof_page_snapshot(snapshot)
+            return page
+
+        updates = []
+        last_page = None
+
+        def page_with_entry(entry, item):
+            is_terminal = item is selected[-1] and terminal is not None
+            next_cursor = (
+                None if is_terminal else
+                self._name_proof_next_cursor(
+                    scripthash, options.cp_height, snapshot, item))
+            return make_page(
+                scripthash, options.cp_height, request_cursor, snapshot_pair,
+                updates + [entry], complete=is_terminal,
+                terminal=terminal if is_terminal else None,
+                next_cursor=next_cursor)
+
+        for item in selected:
+            entry = {
+                'height': item.height,
+                'tx': '',
+                'tx_merkle': {'merkle': [], 'pos': 0},
+            }
+
+            def checked_page():
+                page = page_with_entry(entry, item)
+                return page if encoded_result_size(page) <= options.max_bytes else None
+
+            page = checked_page()
+            if page is None:
+                if last_page is None:
+                    raise name_proof_error(ENTRY_TOO_LARGE)
+                await self._validate_name_proof_page_snapshot(snapshot)
+                return last_page
+
+            try:
+                entry['tx'] = await self._name_transaction_get(
+                    hash_to_hex_str(item.tx_hash), item.height)
+            except DB.DBError as error:
+                raise name_proof_error(SNAPSHOT_UNSTABLE) from error
+            page = checked_page()
+            if page is None:
+                if last_page is None:
+                    raise name_proof_error(ENTRY_TOO_LARGE)
+                await self._validate_name_proof_page_snapshot(snapshot)
+                return last_page
+
+            self.bump_cost(0.25)
+            try:
+                tx_merkle = await self.transaction_merkle(
+                    hash_to_hex_str(item.tx_hash), item.height)
+            except RPCError as error:
+                if error.code == BAD_REQUEST:
+                    raise name_proof_error(SNAPSHOT_UNSTABLE) from error
+                raise
+            del tx_merkle['block_height']
+            entry['tx_merkle'] = tx_merkle
+
+            if item.height <= options.cp_height:
+                # Avoid checkpoint-header work when the transaction proof
+                # alone has already exhausted the byte budget.
+                page = checked_page()
+                if page is None:
+                    if last_page is None:
+                        raise name_proof_error(ENTRY_TOO_LARGE)
+                    await self._validate_name_proof_page_snapshot(snapshot)
+                    return last_page
+                self.bump_cost(0.25)
+                try:
+                    entry['header'] = await self.block_header(
+                        item.height, options.cp_height)
+                except RPCError as error:
+                    if error.code == BAD_REQUEST:
+                        raise name_proof_error(SNAPSHOT_UNSTABLE) from error
+                    raise
+
+            page = checked_page()
+            if page is None:
+                if last_page is None:
+                    raise name_proof_error(ENTRY_TOO_LARGE)
+                await self._validate_name_proof_page_snapshot(snapshot)
+                return last_page
+
+            updates.append(entry)
+            last_page = page
+
+        await self._validate_name_proof_page_snapshot(snapshot)
+        return last_page
 
     async def name_get_value_proof(self, scripthash, cp_height=0):
         cp_height = non_negative_integer(cp_height)

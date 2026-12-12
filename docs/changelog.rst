@@ -3,6 +3,18 @@
 ===========
 
 
+Unreleased
+==========
+
+* Namecoin: add opt-in ``blockchain.name.get_value_proof_page`` capability
+  with bounded reverse-history work, canonical cursors, pinned snapshots,
+  whole-entry byte budgets and explicit pagination errors.  Advertise the
+  extension through ``server.features`` without raising the Electrum protocol
+  maximum.  Preserve ``blockchain.name.get_value_proof`` and its monolithic
+  response and limits unchanged.  Pagination improves availability only; it
+  does not prove latest value or name absence.
+
+
 Version 1.20.0 (03 June 2026)
 =============================
 

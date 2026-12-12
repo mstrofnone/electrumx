@@ -97,6 +97,12 @@ def check_written(history, histories):
     for hashX, hist in histories.items():
         db_hist = array.array('I', history.get_txnums(hashX, limit=None))
         assert hist == db_hist
+        reverse = history.get_txnums_reverse(
+            hashX, before_tx_num=2**40, max_items=len(hist) + 1,
+            max_scanned=len(hist) + 1, max_rows=100_000)
+        assert [tx_num for tx_num, _flush_id in reverse.items] == list(hist)[::-1]
+        assert reverse.exhausted is True
+        assert reverse.work_limited is False
 
 
 def compact_history(history):
@@ -129,5 +135,15 @@ async def test_compaction(tmpdir):
     # Now test in with random data
     histories = create_histories(history)
     check_written(history, histories)
+    sample_hashX = max(histories, key=lambda hashX: len(histories[hashX]))
+    sample = histories[sample_hashX]
+    first = history.get_txnums_reverse(
+        sample_hashX, before_tx_num=2**40, max_items=1,
+        max_scanned=len(sample) + 1, max_rows=100_000)
     compact_history(history)
     check_written(history, histories)
+    continuation = history.get_txnums_reverse(
+        sample_hashX, before_tx_num=first.items[0][0],
+        row_hint=first.items[0][1], max_items=len(sample),
+        max_scanned=len(sample) + 1, max_rows=100_000)
+    assert [tx_num for tx_num, _flush_id in continuation.items] == list(sample)[-2::-1]
