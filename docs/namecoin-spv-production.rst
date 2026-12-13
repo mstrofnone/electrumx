@@ -102,6 +102,28 @@ may be converted into absence or a successful partial final page.  Stopping
 before a verified terminal likewise provides no oldest-anchor or absence
 claim.
 
+Consensus state proofs are a separate experimental NMC1 integration
+-------------------------------------------------------------------
+
+Deployments whose Core daemon implements ``getnamestateproof`` may also
+advertise ``namecoin_name_state_proof`` and serve
+``blockchain.name.get_state_proof``.  This method uses Core's authenticated
+active-name map at H and its delayed coinbase commitment at H+1.  It does not
+use or change either history proof above.  The server preserves the raw
+coinbase, Merkle branch and radix proof, supplies no root field, and checks
+both hashes and the parent linkage against its indexed chain after the daemon
+call and again before returning.
+
+This is not an ElectrumX indexer-root scheme and cannot be emulated with a
+longer history.  It requires the matching NMC1 Core consensus, proof RPC and
+activation rules.  The current bridge work uses explicit regtest activation;
+it neither enables nor claims mainnet NMC1.  Unsupported, preactivation,
+pruned/unavailable, reorg, backend and resource-limit errors are explicit
+availability failures, not absence.  Clients must still authenticate headers,
+coinbase, Merkle position zero, the exact NMC1 commitment output and the radix
+path, and must not relabel Active(H) as the state after H+1.  See the protocol
+document for the exact envelope, limits and application error codes.
+
 Reproducibility scope
 ---------------------
 

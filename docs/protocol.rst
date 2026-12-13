@@ -174,3 +174,101 @@ proof, same-block transaction position, name-outpoint link, expiration rule
 and checkpoint/FIRSTUPDATE anchor against one authenticated header-chain
 view.  The original monolithic method, including its explicit 100-entry and
 byte-limit failures, remains available and unchanged.
+
+
+Consensus-backed name state proofs (NMC1)
+-----------------------------------------
+
+A Namecoin session with a compatible Core daemon independently advertises::
+
+   "namecoin_name_state_proof": {
+     "version": 1,
+     "proof_format": "nmc-radix-v1",
+     "max_proof_bytes": 1048576
+   }
+
+At protocol 1.4.3 and later, a client that has validated this capability may
+call ``blockchain.name.get_state_proof(name_hex, commitment_block_hash)``.
+The method is separate from both legacy and paginated update-history proofs;
+negotiated protocol version alone does not advertise it, and PROTOCOL_MAX is
+unchanged.  *name_hex* is the exact raw name as canonical lowercase hex, with
+a consensus maximum of 255 decoded bytes.  *commitment_block_hash* is either
+``null`` or one lowercase 32-byte block hash.  There is no options object.
+Malformed arguments, unknown arguments, odd-length or uppercase hex, and
+out-of-range names are rejected with ``BAD_REQUEST`` (code 1) before daemon
+work.
+
+ElectrumX passes the two arguments directly to Core's ``getnamestateproof``
+RPC.  A null hash asks Core for its active-chain tip commitment; an explicit
+hash pins that commitment.  ElectrumX does not construct a state root or proof
+from its History or UTXO indexes and never substitutes monolithic or paginated
+history.  Core must report an activated NMC1 commitment; the capability is not
+an assertion that NMC1 is active on any network.  In particular, this adapter
+does not activate or enable NMC1 on mainnet.
+
+The response has exactly ``version``, ``name_hex``, ``state``, ``commitment``
+and ``proof``.  ``version`` is the integer 1 and *name_hex* exactly matches
+the request.  The other fields are::
+
+   "state": {
+     "height": 100,
+     "block_hash": "<state block hash>"
+   },
+   "commitment": {
+     "height": 101,
+     "block_hash": "<commitment block hash>",
+     "coinbase": "<raw coinbase hex>",
+     "tx_merkle": {"merkle": ["<branch hash>"], "pos": 0}
+   },
+   "proof": {
+     "format": "nmc-radix-v1",
+     "bytes": "<radix proof hex>"
+   }
+
+The commitment height must equal the state height plus one.  The commitment
+block commits the post-state of its parent, so this proves inclusion or
+active-set absence at state height H, not the state after transactions in
+H+1 and not a complete historical update chain.  The raw coinbase and
+``tx_merkle`` are preserved; there is deliberately no server-supplied root
+field.  A verifying client extracts the root from the authenticated NMC1
+coinbase commitment and verifies the radix proof itself.
+
+ElectrumX strictly rejects missing or unknown response fields, incorrect
+JSON types, mismatched request binding, wrong heights or hashes, unsupported
+response/proof versions, a nonzero coinbase Merkle position, and malformed
+hex.  Proof bytes must also begin with radix encoding version 1.  Resource
+ceilings are 1,048,576 decoded proof bytes, 4,000,000 decoded coinbase bytes,
+64 Merkle branch hashes, and the transport-derived encoded response budget.
+The last budget is :envvar:`MAX_SEND` minus the 1,024-byte JSON-RPC envelope
+reserve.  Oversize data fails explicitly and is never truncated.
+
+After Core answers, ElectrumX reads its indexed headers at H and H+1,
+requires both returned hashes to be canonical, and requires the raw H+1
+header's previous-block hash to equal the state hash.  It repeats those
+checks immediately before returning.  Thus a reorg race, including one
+behind a null latest request, fails rather than returning a response from a
+fork.  An extension above H+1 does not change the historical H/H+1 proof;
+clients requiring a current-looking result must independently enforce their
+freshness rule.
+
+State-proof application errors have the following stable codes and messages:
+
+===============  ==================================
+Code             Message
+===============  ==================================
+-32050           ``state_proof_unsupported``
+-32051           ``state_proof_preactivation``
+-32052           ``state_proof_reorg``
+-32053           ``state_proof_unavailable``
+-32054           ``state_proof_invalid_response``
+-32055           ``state_proof_resource_limit``
+-32056           ``state_proof_backend_error``
+===============  ==================================
+
+``state_proof_unavailable`` covers pruned or missing proof data and
+unavailable indexed headers.  It is distinct from a valid radix absence
+proof.  Backend failure, invalid backend data, preactivation, unsupported
+RPC, noncanonical/reorged blocks and resource limits are likewise never
+absence.  Caller cancellation propagates unchanged.  Request timeouts remain
+transport timeouts, and daemon work uses the existing daemon workqueue
+semaphore and request cost accounting.  No error triggers a history fallback.

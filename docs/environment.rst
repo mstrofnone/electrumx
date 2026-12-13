@@ -348,6 +348,16 @@ Operators lowering :envvar:`MAX_SEND` also lower the largest page a client
 may request.  An individual update that cannot fit even an otherwise empty
 page fails explicitly rather than being truncated.
 
+The independent NMC1 ``blockchain.name.get_state_proof`` result uses the same
+1,024-byte envelope reserve and :envvar:`MAX_SEND` result-body backstop.  Its
+advertised one-MiB decoded radix-proof ceiling does not override the transport
+limit: hexadecimal proof, raw coinbase and envelope overhead all count.  An
+otherwise valid proof that cannot fit returns ``state_proof_resource_limit``
+and is never shortened.  There is no state-proof-specific size environment
+variable.  Serving the method also requires a Core daemon implementing
+``getnamestateproof``; ElectrumX does not synthesize the proof from its own
+indexes.
+
 .. envvar:: COST_SOFT_LIMIT
 .. envvar:: COST_HARD_LIMIT
 .. envvar:: REQUEST_SLEEP

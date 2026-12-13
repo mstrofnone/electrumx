@@ -14,6 +14,14 @@ Unreleased
   response and limits unchanged.  Pagination improves availability only; it
   does not prove latest value or name absence.
 
+* Namecoin: add independent ``blockchain.name.get_state_proof`` and
+  ``namecoin_name_state_proof`` capability backed only by Core's NMC1
+  ``getnamestateproof`` RPC.  Strictly validate the delayed H/H+1 envelope,
+  canonical headers and parent linkage; preserve raw coinbase/Merkle/radix
+  data without a root field; and expose typed unsupported, preactivation,
+  reorg, unavailable, backend and resource errors.  No history fallback,
+  protocol-maximum change, or mainnet activation is introduced.
+
 
 Version 1.20.0 (03 June 2026)
 =============================
