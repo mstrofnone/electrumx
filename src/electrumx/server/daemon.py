@@ -359,6 +359,11 @@ class Daemon:
             'incrementalrelayfee': mempool_info['incrementalrelayfee'],
         }
 
+    async def getnamestateproof(self, name_hex, commitment_block_hash=None):
+        '''Return Core's NMC1 proof for a name at a commitment block.'''
+        return await self._send_single(
+            'getnamestateproof', (name_hex, commitment_block_hash))
+
     async def getrawtransaction(self, hex_hash, verbose=False, block_hash=None):
         '''Return the serialized raw transaction with the given hash.
 
