@@ -1,3 +1,4 @@
+import asyncio
 import copy
 from unittest import mock
 
@@ -244,3 +245,44 @@ async def test_daemon_invokes_real_rpc_with_explicit_null_or_pinned_hash():
     assert await daemon.getnamestateproof(NAME_HEX, COMMITMENT_HASH)
     daemon._send_single.assert_awaited_once_with(
         'getnamestateproof', (NAME_HEX, COMMITMENT_HASH))
+
+
+@pytest.mark.asyncio
+async def test_real_daemon_path_retains_workqueue_semaphore():
+    daemon = object.__new__(Daemon)
+    daemon.workqueue_semaphore = asyncio.Semaphore(1)
+    daemon.current_url = lambda: 'http://127.0.0.1:8336/'
+    daemon.init_retry = 0.01
+    daemon.max_retry = 0.04
+    active = 0
+    max_active = 0
+
+    class Response:
+        headers = {'Content-Type': 'application/json'}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self, loads):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            return {'error': None, 'result': valid_response()}
+
+    class Session:
+        def post(self, _url, data):
+            assert 'getnamestateproof' in data
+            return Response()
+
+    daemon.session = Session()
+    results = await asyncio.gather(
+        daemon.getnamestateproof(NAME_HEX, None),
+        daemon.getnamestateproof(NAME_HEX, COMMITMENT_HASH))
+
+    assert results == [valid_response(), valid_response()]
+    assert max_active == 1

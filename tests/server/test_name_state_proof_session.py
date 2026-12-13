@@ -288,3 +288,40 @@ async def test_cancellation_propagates_and_leaves_no_fallback_work():
 
     session.db.fs_block_hashes.assert_not_awaited()
     assert_no_history_fallback(session)
+
+
+@pytest.mark.asyncio
+async def test_timeout_stays_distinct_from_absence_and_backend_errors():
+    session = make_session()
+    session.session_mgr.daemon.getnamestateproof.side_effect = asyncio.TimeoutError
+
+    with pytest.raises(asyncio.TimeoutError):
+        await session.name_get_state_proof(NAME_HEX)
+    session.db.fs_block_hashes.assert_not_awaited()
+    assert_no_history_fallback(session)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_final_chain_recheck_returns_nothing():
+    session = make_session()
+    started = asyncio.Event()
+    calls = 0
+
+    async def pending_final_header(_height):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            started.set()
+            await asyncio.Event().wait()
+        return valid_header()
+
+    session.db.raw_header.side_effect = pending_final_header
+    task = asyncio.create_task(session.name_get_state_proof(NAME_HEX))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert session.db.fs_block_hashes.await_count == 2
+    assert session.db.raw_header.await_count == 2
+    assert_no_history_fallback(session)
