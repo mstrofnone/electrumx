@@ -1,5 +1,7 @@
 import asyncio
 import copy
+import json
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -22,6 +24,9 @@ NAME_HEX = '642f78'
 STATE_HASH = '11' * 32
 COMMITMENT_HASH = '22' * 32
 BRANCH_HASH = '33' * 32
+CORE_VECTORS = json.loads((
+    Path(__file__).parent / 'data' / 'core_name_state_proof_v1.json'
+).read_text(encoding='ascii'))['vectors']
 
 
 def valid_response():
@@ -49,20 +54,22 @@ class FakeDB:
             hex_str_to_hash(response['state']['block_hash']),
             hex_str_to_hash(response['commitment']['block_hash']),
         ]
+        self.state_height = response['state']['height']
+        self.commitment_height = response['commitment']['height']
         self.hash_results = []
         self.header_results = []
         self.fs_block_hashes = mock.AsyncMock(side_effect=self._block_hashes)
         self.raw_header = mock.AsyncMock(side_effect=self._raw_header)
 
     async def _block_hashes(self, height, count):
-        assert (height, count) == (100, 2)
+        assert (height, count) == (self.state_height, 2)
         result = self.hash_results.pop(0) if self.hash_results else self.expected
         if isinstance(result, BaseException):
             raise result
         return copy.deepcopy(result)
 
     async def _raw_header(self, height):
-        assert height == 101
+        assert height == self.commitment_height
         result = self.header_results.pop(0) if self.header_results else valid_header()
         if isinstance(result, BaseException):
             raise result
@@ -144,8 +151,34 @@ async def test_valid_latest_and_pinned_proofs_round_trip(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('vector', CORE_VECTORS, ids=lambda vector: vector['label'])
+async def test_generated_core_v1_vectors_round_trip(vector):
+    response = copy.deepcopy(vector['response'])
+    request = vector['request']
+    session = make_session(response)
+    state_header = bytes.fromhex(vector['headers']['state'])
+    commitment_header = bytes.fromhex(vector['headers']['commitment'])
+    canonical_hashes = [
+        Namecoin.header_hash(state_header),
+        Namecoin.header_hash(commitment_header),
+    ]
+    assert canonical_hashes == session.db.expected
+    session.db.hash_results = [canonical_hashes, canonical_hashes]
+    session.db.header_results = [commitment_header, commitment_header]
+
+    result = await session.name_get_state_proof(
+        request['name_hex'], request['commitment_block_hash'])
+
+    assert result == response
+    assert 'root' not in result
+    session.session_mgr.daemon.getnamestateproof.assert_awaited_once_with(
+        request['name_hex'], request['commitment_block_hash'])
+    assert_no_history_fallback(session)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('name_hex,block_hash', [
-    (None, None), ('0', None), ('GG', None), ('AA', None),
+    (None, None), ('', None), ('0', None), ('GG', None), ('AA', None),
     ('00' * 256, None), (NAME_HEX, '00'), (NAME_HEX, False),
 ])
 async def test_invalid_arguments_fail_before_daemon(name_hex, block_hash):

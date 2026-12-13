@@ -73,8 +73,11 @@ def _is_hash(value):
 
 def validate_state_proof_request(name_hex, commitment_block_hash=None):
     '''Validate arguments before any daemon or indexed-chain work.'''
-    if not _is_lower_hex(name_hex) or len(name_hex) // 2 > MAX_NAME_BYTES:
-        raise RPCError(BAD_REQUEST, 'name_hex must be canonical hex for at most 255 bytes')
+    if (not name_hex or not _is_lower_hex(name_hex)
+            or len(name_hex) // 2 > MAX_NAME_BYTES):
+        raise RPCError(
+            BAD_REQUEST,
+            'name_hex must be nonempty canonical hex for at most 255 bytes')
     if commitment_block_hash is not None and not _is_hash(commitment_block_hash):
         raise RPCError(
             BAD_REQUEST, 'commitment_block_hash must be null or a 32-byte lowercase hash')
@@ -188,8 +191,19 @@ def map_state_proof_daemon_error(error):
     if not isinstance(payload, dict):
         return state_proof_error(STATE_PROOF_BACKEND_ERROR)
     code = payload.get('code')
-    if code == -32601:
-        return state_proof_error(STATE_PROOF_UNSUPPORTED)
+    # Namecoin Core's stable NMC1 codes are authoritative; message matching
+    # below is only a compatibility fallback for older/mock daemon errors.
+    core_errors = {
+        -32601: STATE_PROOF_UNSUPPORTED,
+        -10: STATE_PROOF_UNAVAILABLE,  # initial block download
+        -1001: STATE_PROOF_REORG,  # noncanonical commitment
+        -1002: STATE_PROOF_PREACTIVATION,
+        -1003: STATE_PROOF_UNAVAILABLE,
+        -1004: STATE_PROOF_RESOURCE_LIMIT,  # work/proof limit
+        -1005: STATE_PROOF_REORG,
+    }
+    if code in core_errors:
+        return state_proof_error(core_errors[code])
     if code in STATE_PROOF_ERROR_NAMES:
         return state_proof_error(code)
 

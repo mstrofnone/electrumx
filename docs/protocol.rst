@@ -191,8 +191,9 @@ At protocol 1.4.3 and later, a client that has validated this capability may
 call ``blockchain.name.get_state_proof(name_hex, commitment_block_hash)``.
 The method is separate from both legacy and paginated update-history proofs;
 negotiated protocol version alone does not advertise it, and PROTOCOL_MAX is
-unchanged.  *name_hex* is the exact raw name as canonical lowercase hex, with
-a consensus maximum of 255 decoded bytes.  *commitment_block_hash* is either
+unchanged.  *name_hex* is the exact raw name as nonempty canonical lowercase
+hex, with a consensus maximum of 255 decoded bytes.  *commitment_block_hash*
+is either
 ``null`` or one lowercase 32-byte block hash.  There is no options object.
 Malformed arguments, unknown arguments, odd-length or uppercase hex, and
 out-of-range names are rejected with ``BAD_REQUEST`` (code 1) before daemon
@@ -265,10 +266,13 @@ Code             Message
 -32056           ``state_proof_backend_error``
 ===============  ==================================
 
-``state_proof_unavailable`` covers pruned or missing proof data and
-unavailable indexed headers.  It is distinct from a valid radix absence
-proof.  Backend failure, invalid backend data, preactivation, unsupported
-RPC, noncanonical/reorged blocks and resource limits are likewise never
+Core's typed NMC1 errors ``-1001`` through ``-1005`` map respectively to
+reorg, preactivation, unavailable, resource-limit and reorg application
+errors.  Initial block download is unavailable.  ``state_proof_unavailable``
+covers pruned or missing proof data and unavailable indexed headers.  It is
+distinct from a valid radix absence proof.  Backend failure, invalid backend
+data, preactivation, unsupported RPC, noncanonical/reorged blocks and
+resource limits are likewise never
 absence.  Caller cancellation propagates unchanged.  Request timeouts remain
 transport timeouts, and daemon work uses the existing daemon workqueue
 semaphore and request cost accounting.  No error triggers a history fallback.

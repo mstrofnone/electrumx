@@ -84,8 +84,7 @@ def test_valid_absence_and_inclusion_envelopes_are_preserved(proof_bytes):
     assert 'root' not in result
 
 
-def test_empty_raw_name_is_valid_and_maximum_name_is_bounded():
-    assert validate_state_proof_request('', None) == ('', None)
+def test_maximum_raw_name_is_bounded():
     maximal = '00' * 255
     assert validate_state_proof_request(maximal, COMMITMENT_HASH) == (
         maximal, COMMITMENT_HASH)
@@ -93,7 +92,7 @@ def test_empty_raw_name_is_valid_and_maximum_name_is_bounded():
 
 
 @pytest.mark.parametrize('name_hex', [
-    None, 0, False, b'00', '0', 'gg', 'AA', '00 11', '0x00',
+    None, 0, False, b'00', '', '0', 'gg', 'AA', '00 11', '0x00',
 ])
 def test_invalid_name_hex_is_rejected(name_hex):
     assert_error(1, validate_state_proof_request, name_hex, None)
@@ -210,6 +209,18 @@ def test_encoded_response_transport_boundary_is_enforced():
 
 @pytest.mark.parametrize('payload,expected', [
     ({'code': -32601, 'message': 'Method not found'}, STATE_PROOF_UNSUPPORTED),
+    ({'code': -10, 'message': 'Namecoin is downloading blocks...'},
+     STATE_PROOF_UNAVAILABLE),
+    ({'code': -1001, 'message': 'Commitment block is not on the active chain'},
+     STATE_PROOF_REORG),
+    ({'code': -1002, 'message': 'Commitment block is before NMC1 activation'},
+     STATE_PROOF_PREACTIVATION),
+    ({'code': -1003, 'message': 'Name undo data is unavailable or pruned'},
+     STATE_PROOF_UNAVAILABLE),
+    ({'code': -1004, 'message': 'Active state exceeds 1000000 names'},
+     STATE_PROOF_RESOURCE_LIMIT),
+    ({'code': -1005, 'message': 'Selected commitment left the active chain'},
+     STATE_PROOF_REORG),
     ({'code': -8, 'message': 'NMC1 preactivation commitment'},
      STATE_PROOF_PREACTIVATION),
     ({'code': -8, 'message': 'block is not in active chain'}, STATE_PROOF_REORG),
