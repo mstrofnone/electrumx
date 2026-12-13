@@ -44,6 +44,11 @@ from electrumx.server.name_proof import (
     make_page, name_proof_error, page_feature, parse_options,
     result_body_allowance,
 )
+from electrumx.server.name_state_proof import (
+    STATE_PROOF_REORG, STATE_PROOF_UNAVAILABLE, map_state_proof_daemon_error,
+    state_proof_error, state_proof_feature, validate_state_proof_request,
+    validate_state_proof_response,
+)
 from electrumx.server.transport import PaddedRSTransport
 
 if TYPE_CHECKING:
@@ -2106,6 +2111,7 @@ class NameIndexElectrumX(ElectrumX):
     def server_features(cls, env):
         features = super().server_features(env)
         features['namecoin_name_value_proof_page'] = page_feature(env.max_send)
+        features['namecoin_name_state_proof'] = state_proof_feature()
         return features
 
     def set_request_handlers(self, ptuple):
@@ -2115,6 +2121,61 @@ class NameIndexElectrumX(ElectrumX):
             self.request_handlers['blockchain.name.get_value_proof'] = self.name_get_value_proof
             self.request_handlers[
                 'blockchain.name.get_value_proof_page'] = self.name_get_value_proof_page
+            self.request_handlers[
+                'blockchain.name.get_state_proof'] = self.name_get_state_proof
+
+    async def name_get_state_proof(self, name_hex, commitment_block_hash=None):
+        '''Proxy a strict Core NMC1 proof at canonical indexed headers.'''
+        name_hex, commitment_block_hash = validate_state_proof_request(
+            name_hex, commitment_block_hash)
+        self.bump_cost(1.0 + len(name_hex) / 5000)
+        try:
+            response = await self.session_mgr.daemon.getnamestateproof(
+                name_hex, commitment_block_hash)
+        except DaemonError as error:
+            raise map_state_proof_daemon_error(error) from error
+
+        response = validate_state_proof_response(
+            response, name_hex=name_hex,
+            commitment_block_hash=commitment_block_hash,
+            max_send=self.env.max_send)
+        self.bump_cost(0.1 + (
+            len(response['commitment']['coinbase'])
+            + len(response['proof']['bytes'])) / 5000)
+
+        await self._validate_name_state_proof_chain(response)
+        # Core may have answered a latest request during a reorg.  Recheck both
+        # headers and the parent linkage immediately before returning.
+        await self._validate_name_state_proof_chain(response)
+        return response
+
+    async def _validate_name_state_proof_chain(self, response):
+        state = response['state']
+        commitment = response['commitment']
+        expected_hashes = [
+            hex_str_to_hash(state['block_hash']),
+            hex_str_to_hash(commitment['block_hash']),
+        ]
+        self.bump_cost(0.1)
+        try:
+            block_hashes = await self.db.fs_block_hashes(state['height'], 2)
+        except (DB.DBError, IndexError, OSError) as error:
+            raise state_proof_error(STATE_PROOF_UNAVAILABLE) from error
+        if (not isinstance(block_hashes, list) or len(block_hashes) != 2
+                or any(not isinstance(value, bytes) or len(value) != 32
+                       for value in block_hashes)):
+            raise state_proof_error(STATE_PROOF_UNAVAILABLE)
+        if block_hashes != expected_hashes:
+            raise state_proof_error(STATE_PROOF_REORG)
+
+        try:
+            commitment_header = await self.db.raw_header(commitment['height'])
+        except (DB.DBError, IndexError, OSError) as error:
+            raise state_proof_error(STATE_PROOF_UNAVAILABLE) from error
+        if not isinstance(commitment_header, bytes) or len(commitment_header) < 80:
+            raise state_proof_error(STATE_PROOF_UNAVAILABLE)
+        if commitment_header[4:36] != expected_hashes[0]:
+            raise state_proof_error(STATE_PROOF_REORG)
 
     async def _name_transaction_get(self, tx_hash, height):
         '''Return a raw transaction, scoped to its indexed block hash.'''
